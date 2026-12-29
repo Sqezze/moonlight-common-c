@@ -1,5 +1,11 @@
 #include "Limelight-internal.h"
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <errno.h>
+#include <sys/resource.h>
+#endif
+
 #define FIRST_FRAME_MAX 1500
 #define FIRST_FRAME_TIMEOUT_SEC 10
 
@@ -33,6 +39,76 @@ static bool receivedFullFrame;
 // can smooth over transient pauses in network traffic
 // and subsequent packet/frame bursts that follow.
 #define RTP_RECV_PACKETS_BUFFERED 2048
+
+#if defined(__ANDROID__)
+// Artemis S905X4 Stage 2: explicit UDP receive buffer sizing for the video
+// socket. Android caps SO_RCVBUF at net.core.rmem_max (262144 on the
+// MagentaTV One 2 / S905X4), so request 512 KiB first (Linux doubles the
+// requested value for accounting and clamps at rmem_max) and fall back to an
+// explicit 256 KiB request if the larger one fails or leaves an effective
+// buffer that is too small.
+#define BAYOU_VIDEO_RCVBUF_TARGET   524288
+#define BAYOU_VIDEO_RCVBUF_MIN      262144
+
+// Artemis S905X4 Stage 2: VideoRecv thread priority. Negative nice values
+// require CAP_SYS_NICE or a suitable RLIMIT_NICE, so degrade gracefully.
+#define BAYOU_VIDEO_PRIO_TARGET     (-16)
+#define BAYOU_VIDEO_PRIO_FALLBACK   (-10)
+
+// Filled in startVideoStream() and reported together with the VideoRecv thread
+// priority in the single BAYOU_NET line emitted when the receive thread starts.
+static int bayouVideoRcvBufReq = -1;
+static int bayouVideoRcvBufActual = -1;
+static int bayouVideoRcvBufFallback = 0;
+static int bayouVideoRcvBufErrno = 0;
+
+static void configureBayouVideoRecvBuffer(SOCKET s) {
+    int req = BAYOU_VIDEO_RCVBUF_TARGET;
+    int actual = -1;
+    int fallback = 0;
+    int err = 0;
+    socklen_t len;
+
+    if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char*)&req, sizeof(req)) != 0) {
+        err = errno;
+        req = BAYOU_VIDEO_RCVBUF_MIN;
+        fallback = 1;
+        if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char*)&req, sizeof(req)) != 0) {
+            err = errno;
+        }
+    }
+
+    len = sizeof(actual);
+    if (getsockopt(s, SOL_SOCKET, SO_RCVBUF, (char*)&actual, &len) != 0) {
+        if (err == 0) {
+            err = errno;
+        }
+        actual = -1;
+    }
+    else if (actual < BAYOU_VIDEO_RCVBUF_MIN && !fallback) {
+        // The kernel accepted the larger request but reports an effective
+        // buffer below 256 KiB. Retry explicitly at the minimum allowed size.
+        req = BAYOU_VIDEO_RCVBUF_MIN;
+        fallback = 1;
+        if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char*)&req, sizeof(req)) != 0) {
+            err = errno;
+        }
+
+        len = sizeof(actual);
+        if (getsockopt(s, SOL_SOCKET, SO_RCVBUF, (char*)&actual, &len) != 0) {
+            if (err == 0) {
+                err = errno;
+            }
+            actual = -1;
+        }
+    }
+
+    bayouVideoRcvBufReq = req;
+    bayouVideoRcvBufActual = actual;
+    bayouVideoRcvBufFallback = fallback;
+    bayouVideoRcvBufErrno = err;
+}
+#endif
 
 // Initialize the video stream
 void initializeVideoStream(void) {
@@ -91,6 +167,42 @@ static void VideoReceiveThreadProc(void* context) {
     bool useSelect;
     int waitingForVideoMs;
     bool encrypted;
+
+#if defined(__ANDROID__)
+    {
+        int prioReq = BAYOU_VIDEO_PRIO_TARGET;
+        int prioActual;
+        int prioErr = 0;
+
+        // Raise the UDP receive thread priority so the socket buffer is drained
+        // promptly even when GC/UI threads are busy. If negative nice values
+        // are rejected, fall back from -16 to -10 and then simply keep whatever
+        // priority the thread already has (never fail the stream for this).
+        if (setpriority(PRIO_PROCESS, 0, prioReq) != 0) {
+            prioReq = BAYOU_VIDEO_PRIO_FALLBACK;
+            if (setpriority(PRIO_PROCESS, 0, prioReq) != 0) {
+                prioErr = errno;
+                prioReq = 0;
+            }
+        }
+
+        errno = 0;
+        prioActual = getpriority(PRIO_PROCESS, 0);
+        if (prioActual == -1 && errno != 0) {
+            prioErr = errno;
+        }
+
+        // Exactly one BAYOU_NET line per video socket / VideoRecv thread.
+        // __android_log_print is a native liblog call (no BuildConfig.DEBUG or
+        // R8 gating), so it is emitted identically in Release and debug APKs.
+        __android_log_print(ANDROID_LOG_INFO, "BAYOU_NET",
+                            "BAYOU_NET rcvbuf_req=%d rcvbuf_actual=%d rcvbuf_fallback=%d "
+                            "video_prio=%d video_prio_req=%d video_prio_errno=%d rcvbuf_errno=%d",
+                            bayouVideoRcvBufReq, bayouVideoRcvBufActual,
+                            bayouVideoRcvBufFallback, prioActual, prioReq,
+                            prioErr, bayouVideoRcvBufErrno);
+    }
+#endif
 
     encrypted = !!(EncryptionFeaturesEnabled & SS_ENC_VIDEO);
     decryptedSize = StreamConfig.packetSize + MAX_RTP_HEADER_SIZE;
@@ -337,6 +449,10 @@ int startVideoStream(void* rendererContext, int drFlags) {
         VideoCallbacks.cleanup();
         return LastSocketError();
     }
+
+#if defined(__ANDROID__)
+    configureBayouVideoRecvBuffer(rtpSocket);
+#endif
 
     VideoCallbacks.start();
 
